@@ -53,6 +53,7 @@ coverage.xml
 *.py,cover
 .hypothesis/
 .pytest_cache/
+.mypy_cache/
 cover/
 
 # Jupyter Notebook
@@ -105,3 +106,30 @@ log/*
 
 # skills
 .claude/*
+
+# Local inference checkpoints and credentials
+/models/
+/checkpoints/
+*.safetensors
+*.gguf
+*.ckpt
+.env.*
+!.env.example
+
+# K-bounded benchmark runs, client reports and scheduler traces
+chitu-k-*/
+probe-results/
+fixed-k-dataset/
+scheduler_probe.*.jsonl
+workload_results.csv
+scheduler_steps.csv
+train-stall.csv
+train-stall.json
+*prometheus_*.yml
+*.log
+/benchmarks/experiment/*.json
+/benchmarks/*-schedule.json
+/benchmarks/*-summary.json
+/benchmarks/*-train.json
+/benchmarks/*-single.json
+/benchmarks/*-control.json

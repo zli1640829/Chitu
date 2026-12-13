@@ -129,6 +129,7 @@ class PpConfig(PpConfigLegacy):
 class SchedulerConfig:
     pp_config: PpConfig = MISSING
     type: str = MISSING
+    max_consecutive_prefills: Optional[int] = None
 
 
 @dataclass

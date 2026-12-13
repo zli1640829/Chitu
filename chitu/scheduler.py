@@ -126,6 +126,17 @@ class SchedulerGroupList:
 class Scheduler:
     @staticmethod
     def build(args, infer_args, *, dp_rank: int):
+        bound = getattr(args, "max_consecutive_prefills", None)
+        if bound is not None and (
+            infer_args.cache_type != "paged"
+            or infer_args.dp_size != 1
+            or infer_args.pp_size != 1
+            or args.type.lower() != "request_preset,prefill_first,fcfs"
+        ):
+            raise ValueError(
+                "max_consecutive_prefills requires paged cache, DP=PP=1 "
+                "and request_preset,prefill_first,fcfs"
+            )
         max_reqs_per_dp = compute_local_batch_size_dist_in_dp(
             infer_args.max_batch_size, infer_args.dp_size
         )[dp_rank]
@@ -182,6 +193,7 @@ class Scheduler:
             dp_rank=dp_rank,
             prefill_chunk_size=prefill_chunk_size_per_dp,
             auto_decode_num_tasks=auto_decode_num_tasks,
+            max_consecutive_prefills=bound,
         )
 
     def __init__(
@@ -196,6 +208,7 @@ class Scheduler:
         dp_rank: int = 0,
         prefill_chunk_size: Optional[int] = None,
         auto_decode_num_tasks: bool = False,
+        max_consecutive_prefills: Optional[int] = None,
     ):
         """
         Initialize the scheduler.
@@ -231,6 +244,10 @@ class Scheduler:
         self.prefill_num_tasks = prefill_num_tasks
         self.decode_num_tasks = decode_num_tasks
         self.auto_decode_num_tasks = auto_decode_num_tasks
+        if max_consecutive_prefills is not None and max_consecutive_prefills < 1:
+            raise ValueError("max_consecutive_prefills must be positive or null")
+        self.max_consecutive_prefills = max_consecutive_prefills
+        self.consecutive_prefills = 0
         self.prefill_chunk_size = prefill_chunk_size
         self.cache_manager_dict = cache_manager_dict
         self.num_scheduler_groups = num_scheduler_groups
@@ -642,6 +659,7 @@ class Scheduler:
     ) -> list[str]:
         sgroup_id = self.sgroup_list.get_current_sgroup()
         if TaskPool.is_empty():
+            self.consecutive_prefills = 0
             logger.debug("TaskPool is empty, returning empty task list.")
             return []
 
@@ -683,12 +701,14 @@ class Scheduler:
 
         if len(task_ids) == 0:
             # No avaliable tasks, returning empty task list.
+            self.consecutive_prefills = 0
             # This is in a busy loop waiting for tasks, so don't print logs here.
             return []
 
         with step_timer("sched.ttft_filter"):
             task_ids = self._drop_ttft_expired_candidates(task_ids)
         if len(task_ids) == 0:
+            self.consecutive_prefills = 0
             return []
 
         with step_timer("sched.sort"):
@@ -705,11 +725,29 @@ class Scheduler:
         if filter_task_type not in {TaskType.Prefill, TaskType.Decode}:
             raise NotImplementedError(f"Unexpected task type: {filter_task_type}")
 
+        # Count batches only while a decode at the highest priority is waiting.
+        # Keep the sorted candidates intact for cache management and eviction.
+        bound = self.max_consecutive_prefills
+        decode_waiting = False
+        if bound is not None:
+            top_priority = TaskPool.pool[task_ids[0]].priority
+            decode_waiting = not self.is_warmup_stage and any(
+                TaskPool.pool[tid].task_type == TaskType.Decode
+                and TaskPool.pool[tid].priority == top_priority
+                for tid in task_ids
+            )
+            if not decode_waiting:
+                self.consecutive_prefills = 0
+            elif self.consecutive_prefills >= bound:
+                filter_task_type = TaskType.Decode
+
         # scheduling prefill tasks
         if filter_task_type == TaskType.Prefill:
             with step_timer("sched.prefill_tasks"):
                 prefill_task_ids = self._schedule_prefill_tasks(task_ids)
             if prefill_task_ids:
+                if decode_waiting:
+                    self.consecutive_prefills += 1
                 task_ids = prefill_task_ids
             else:
                 # No available prefill tasks, we can schedule decode at this condition
@@ -717,6 +755,7 @@ class Scheduler:
 
         # scheduling decode tasks
         if filter_task_type == TaskType.Decode:
+            self.consecutive_prefills = 0
             with step_timer("sched.decode_tasks"):
                 task_ids = self._schedule_decode_tasks(task_ids)
 

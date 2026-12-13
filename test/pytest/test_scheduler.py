@@ -265,7 +265,8 @@ def test_chunked_prefill_skew():
     assert sorted(batch4_ids) == sorted(["req_0", "req_1", "req_2", "req_3"])
 
 
-def test_priority_prefill_first():
+@pytest.mark.parametrize("bound", [None, 1, 2])
+def test_priority_prefill_first(bound):
     set_global_args(
         OmegaConf.create(
             {
@@ -301,6 +302,7 @@ def test_priority_prefill_first():
         cache_manager_dict=Backend.cache_managers[0],
         scheduler_type="prefill_first",
         num_scheduler_groups=1,
+        max_consecutive_prefills=bound,
     )
 
     main_manager: PagedKVCacheManager = Backend.cache_managers[0]["main"]
@@ -340,14 +342,20 @@ def test_priority_prefill_first():
 
     scheduler.prepare_for_schedule()
     batch2_ids = scheduler.schedule()
-    assert sorted(batch2_ids) == sorted(["req_0", "req_4"])
+    if bound == 1:
+        assert batch2_ids == ["req_2", "req_5"]
+    else:
+        assert sorted(batch2_ids) == sorted(["req_0", "req_4"])
     for task_id in batch2_ids:
         TaskPool.pool[task_id].set_stopped()
     scheduler.update(batch2_ids)
 
     scheduler.prepare_for_schedule()
     batch3_ids = scheduler.schedule()
-    assert sorted(batch3_ids) == sorted(["req_2", "req_5"])
+    if bound == 1:
+        assert batch3_ids == ["req_0", "req_4"]
+    else:
+        assert batch3_ids == ["req_2", "req_5"]
     for task_id in batch3_ids:
         TaskPool.pool[task_id].set_stopped()
     scheduler.update(batch3_ids)

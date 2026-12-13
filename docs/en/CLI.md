@@ -885,6 +885,13 @@ Acceptable values: An ordered comma separated list of scheduler types among:
 
 *Default: `"request_preset,prefill_first,fcfs"`.*
 
+### Argument `scheduler.max_consecutive_prefills`
+
+Maximum consecutive prefill batches while equal-priority decode work waits.
+null disables the bound. Requires paged cache, DP=PP=1 and the default policy.
+
+*Default: `null`.*
+
 ### `scheduler.pp_config`
 
 Configs how to schedule for micro batches use for Pipeline Parallelism. Ignore when `pp_size == 1`.

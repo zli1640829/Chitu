@@ -1,3 +1,87 @@
+# Understanding Prefill–Decode Scheduling Trade-offs in Chitu
+
+This CSC290 project studies how new prompts interrupt ongoing output on a
+single GPU. It builds on [Chitu at 4cfae487](https://github.com/thu-pacman/chitu/tree/4cfae487).
+The original Chitu documentation follows the experiment guide below.
+
+## How the scheduler works
+
+Chitu normally favors prefill when requests have equal priority. With
+`scheduler.max_consecutive_prefills=K`, the scheduler counts successful
+prefill batches while a top-priority decode is waiting. After K such batches,
+it tries a decode step and resets the counter. Capacity checks still apply.
+One prefill step can take a long time, so K gives no wall-clock latency guarantee.
+
+The default value is `null`. Fixed K requires paged KV cache, DP=PP=1 and
+`request_preset,prefill_first,fcfs`. The FCFS baseline removes only the
+prefill scorer. The experiment uses equal request priorities.
+
+## Reproduce the experiment
+
+Clone the repository on Linux or WSL with an NVIDIA GPU. Follow the
+[Chitu installation guide](docs/en/DEVELOPMENT.md) and activate the environment.
+Place the Qwen2.5-0.5B-Instruct checkpoint in `~/models/Qwen2.5-0.5B-Instruct`.
+The runner needs Python with Chitu, PyTorch and aiohttp, Bash, curl and a free
+local port 21002. Run from the repository root.
+
+```bash
+git clone --recurse-submodules https://github.com/zli1640829/Chitu.git
+cd Chitu
+# After installing Chitu and activating its environment
+nvidia-smi
+bash benchmarks/run_k_bounded.sh pf fcfs 1 2 4 8
+bash benchmarks/run_k_bounded.sh 8 4 2 1 fcfs pf
+bash benchmarks/run_k_bounded.sh 1 8 4 2 fcfs pf
+```
+
+The runner starts and stops a server per policy. Each invocation prints a
+fresh `~/chitu-k-XXXXXXXX` directory. It contains `experiment.log`,
+`workload_results.csv` and `scheduler_steps.csv`, plus per-policy traces.
+A complete six-policy run has 18 workload rows. Invalid measurements get up
+to three retries. Exhausted workloads are marked invalid and excluded from
+the CSVs. See the [benchmark guide](benchmarks/scheduler_probe_README.md)
+for workload options, timing definitions and how to merge runs.
+
+## Preliminary results
+
+Eight requests each generate 1,024 tokens. Once all eight streams have
+produced two content events, the client waits 200 ms. It then injects zero
+requests (`control`), one (`single`) or 32 spaced 50 ms apart (`train`).
+Each injected request used 2,077 prompt tokens including the chat template
+and produced one token in these runs.
+
+The table shows arithmetic means of three per-run measurements for `train`.
+Gaps measure time between nonempty streaming events on the original requests.
+They approximate token latency. TTFT measures time to first content for new
+requests. Throughput covers all measured output tokens, excluding warmup.
+
+| Policy | P95 gap (ms) | Max gap (ms) | P95 TTFT (ms) | Output (tokens/s) |
+| --- | ---: | ---: | ---: | ---: |
+| Prefill-first | 27.74 | 3757.27 | 2592.92 | 677.35 |
+| FCFS | 34.61 | 248.84 | 12149.42 | 594.05 |
+| K=1 | 50.77 | 553.36 | 3091.24 | 624.31 |
+| K=2 | 45.42 | 766.19 | 3548.99 | 575.67 |
+| K=4 | 44.27 | 812.29 | 3251.50 | 560.60 |
+| K=8 | 32.62 | 1074.04 | 2384.59 | 666.33 |
+
+All four bounds reduced the longest pause. None improved mean P95 gap.
+With K=8 the mean maximum gap fell by 71% and throughput fell by 1.6%.
+Even the control runs varied, so these measurements do not establish an
+optimal K. This repository implements fixed K and trace collection only.
+
+## Code and checks
+
+- [Scheduling logic](chitu/scheduler.py) and [configuration](chitu/config/serve_config.yaml)
+- [Experiment runner](benchmarks/run_k_bounded.sh), [client](benchmarks/scheduler_probe_client.py) and [server instrumentation](benchmarks/scheduler_probe_server.py)
+- [Trace summary](benchmarks/scheduler_probe_analyze.py), [stall analysis](benchmarks/scheduler_probe_stall.py) and [CSV export](benchmarks/scheduler_probe_export.py)
+
+```bash
+python -m pytest -q test/pytest/test_scheduler.py
+bash benchmarks/test_probe_retry.sh
+```
+
+---
+
 <img src="docs/logo.png" width="20%">
 
 # Chitu「赤兔」
