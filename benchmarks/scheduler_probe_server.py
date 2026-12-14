@@ -1,4 +1,4 @@
-"""Launch the normal server with diagnostic scheduling traces, without policy changes."""
+"""Launch a traced server with optional closed-loop CPU GRU scheduling."""
 
 import atexit
 import functools
@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 for parent in Path(__file__).resolve().parents:
     if (parent / "chitu" / "__init__.py").is_file():
@@ -17,6 +18,25 @@ else:
 
 
 def main():
+    compact = "--stall-only" in sys.argv
+    gru = None
+    if "--gru" in sys.argv:
+        if compact:
+            raise ValueError("GRU requires the full scheduler probe")
+        from online_gru import OnlineGRU
+
+        index = sys.argv.index("--gru")
+        gru = OnlineGRU(sys.argv[index + 1])
+        del sys.argv[index : index + 2]
+    if compact:
+        sys.argv.remove("--stall-only")
+        from stall_features import StallMonitor
+
+        monitor = StallMonitor()
+        writer = ThreadPoolExecutor(max_workers=1)
+        # Start the writer before any measured scheduling step.
+        writer.submit(lambda: None).result()
+        reports = []
     from chitu.profiler import MemoryRecorder
 
     MemoryRecorder.init()
@@ -24,16 +44,42 @@ def main():
     from chitu.backend import Backend
     from chitu.scheduler import Scheduler
     from chitu.task import TaskPool, TaskType
-    from chitu.serve.main import main as serve
+    import chitu.serve.main as server
 
-    trace = open(f"scheduler_probe.{os.getpid()}.jsonl", "w", encoding="utf-8")
+    # Chitu clears is_warmup_stage before its synthetic Decode passes.
+    # Keep both phases out of the live GRU episode.
+    warming = False
+    original_warmup = server.warmup_engine
+
+    @functools.wraps(original_warmup)
+    def warmup(*args, **kwargs):
+        nonlocal warming
+        warming = True
+        try:
+            return original_warmup(*args, **kwargs)
+        finally:
+            warming = False
+
+    # An idle server may never enter run() again before the client exports.
+    # Publish every complete JSON line, including the last batch of a trial.
+    prefix = "stall_features" if compact else "scheduler_probe"
+    trace = open(f"{prefix}.{os.getpid()}.jsonl", "w", buffering=1, encoding="utf-8")
     atexit.register(trace.close)
-    state = {"step": 0, "calls": [], "last_flush": time.monotonic()}
+    state = {"step": 0, "calls": [], "checked": False}
     original_schedule = Scheduler.schedule
     original_run = engine.chitu_run_main_rank
 
+    def report(ts, features):
+        trace.write(json.dumps(dict(snapshot_monotonic_ns=ts, **features)) + "\n")
+
     @functools.wraps(original_schedule)
     def schedule(self, *args, **kwargs):
+        if not TaskPool.id_list:
+            if gru is not None and gru.context:
+                gru.reset()
+            return original_schedule(self, *args, **kwargs)
+        if compact and self.is_warmup_stage:
+            return original_schedule(self, *args, **kwargs)
         # Readiness is not a guarantee that all resource checks will succeed.
         snapshot_ns = time.monotonic_ns()
         ready_decode = []
@@ -51,14 +97,64 @@ def main():
             ):
                 ready_prefill += 1
                 queued_prompt_tokens += task.prefix_tokens_len
-        streak_before = self.consecutive_prefills
+        if compact:
+            counts = (len(ready_decode), ready_prefill, queued_prompt_tokens)
+            features = monitor.before(snapshot_ns, *counts)
+            if features is not None:
+                while reports and reports[-1].done():
+                    reports.pop().result()
+                reports.append(writer.submit(report, snapshot_ns, features))
+            selected = original_schedule(self, *args, **kwargs)
+            if selected:
+                monitor.after(
+                    snapshot_ns,
+                    *counts,
+                    TaskPool.pool[selected[0]].task_type.name,
+                    len(selected),
+                )
+            return selected
+        live = gru is not None and not warming and not self.is_warmup_stage
+        if live:
+            if not state["checked"] and (
+                self.max_consecutive_prefills is not None
+                or Backend.args.scheduler.type != "request_preset,prefill_first,fcfs"
+                or Backend.args.infer.dp_size != 1
+                or Backend.args.infer.pp_size != 1
+                or Backend.args.infer.tp_size != 1
+                or Backend.args.infer.prefill_chunk_size != 2048
+                or Backend.args.infer.enable_prefix_caching
+                or Backend.args.infer.cache_type != "paged"
+                or Backend.args.models.name != "Qwen2.5-0.5B-Instruct"
+            ):
+                raise ValueError("Use the single-GPU configuration in run_k_bounded.sh")
+            state["checked"] = True
+            gru.before(
+                TaskPool.pool,
+                snapshot_ns,
+                ready_decode,
+                ready_prefill,
+                queued_prompt_tokens,
+            )
+            self.prefer_decode = (
+                gru.prefer_decode if ready_decode and ready_prefill else None
+            )
+        streak_before = gru.streak if live else self.consecutive_prefills
         begin = time.perf_counter()
         selected = original_schedule(self, *args, **kwargs)
         schedule_ms = (time.perf_counter() - begin) * 1000
         selected_at = time.monotonic_ns()
         selected_at_unix = time.time_ns()
+        if (
+            live
+            and selected
+            and TaskPool.pool[selected[0]].task_type == TaskType.Prefill
+        ):
+            for tid in selected:
+                gru.context[tid] = TaskPool.pool[tid].prefix_tokens_len
         state["calls"].append(
             {
+                "gru": gru.name if live else None,
+                "prediction": gru.report if live else None,
                 "snapshot_monotonic_ns": snapshot_ns,
                 "ready_prefill_count": ready_prefill,
                 "ready_prefill_prompt_tokens": queued_prompt_tokens,
@@ -94,6 +190,10 @@ def main():
         end = time.time_ns()
         calls = state["calls"]
         if any(c["selected"] for c in calls):
+            if gru is not None and calls[0]["gru"]:
+                (call,) = calls
+                gru.after(call, elapsed)
+                call["streak_after"] = gru.streak
             trace.write(
                 json.dumps(
                     {
@@ -104,23 +204,27 @@ def main():
                         "start_unix_ns": start,
                         "end_unix_ns": end,
                         "host_step_ms": elapsed,
-                        "warmup": any(s.is_warmup_stage for s in Backend.schedulers),
+                        "warmup": warming
+                        or any(s.is_warmup_stage for s in Backend.schedulers),
                         "calls": calls,
                     }
                 )
                 + "\n"
             )
             state["step"] += 1
-        if time.monotonic() - state["last_flush"] > 1:
-            trace.flush()
-            state["last_flush"] = time.monotonic()
         return result
 
     Scheduler.schedule = schedule
-    engine.chitu_run_main_rank = run
+    if not compact:
+        engine.chitu_run_main_rank = run
     try:
-        serve()
+        server.warmup_engine = warmup
+        server.main()
     finally:
+        if compact:
+            writer.shutdown()
+            for future in reports:
+                future.result()
         trace.flush()
 
 

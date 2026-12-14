@@ -1,5 +1,43 @@
 # Minimal prefill interference probes
 
+## Collect workloads for a decision tree
+
+Use a dedicated GPU and the same WSL environment, checkpoint and port as the
+fixed K runner below. Run one command at a time from the repository root.
+
+```bash
+python benchmarks/run_workload_sweep.py --preset smoke --out ~/chitu-k-smoke
+python benchmarks/run_workload_sweep.py --preset pilot --out ~/chitu-k-pilot
+python benchmarks/run_workload_sweep.py --preset full --repeats 3 --out ~/chitu-k-full --dry-run
+python benchmarks/run_workload_sweep.py --preset full --repeats 3 --out ~/chitu-k-full
+```
+
+The smoke check uses two policies and shortened requests. Keep it separate.
+Pilot covers eight workloads once. Full crosses 2, 4, 8 or 12 active streams
+with 256, 512, 1024 or 2048 raw prompt tokens and 25, 50, 100 or 200 ms between
+sends. Pilot and full use 1024 output tokens per initial stream and 32 new
+one-token requests. Only the sustained injection mode runs. A slow arrival
+schedule can outlast the original streams. Check the traces for actual overlap.
+
+Each repeat shuffles workloads with a fixed seed and reuses the same order
+for all policies. Policies rotate across repeats. One server handles a block
+of workloads under a single policy. A successful trial publishes its own
+CSV files before the next trial starts. Repeat the same command to resume.
+Use a fresh directory if the model, machine, code or experiment plan changes.
+
+The root contains the plan and four CSVs. After each block, workload_results
+lists valid trials, matched_results includes only complete policy comparisons
+within a repeat, and policy_summary averages metrics across all planned repeats
+per workload and policy. The final scheduler_steps file joins to matched_results
+on run_id and policy within a sweep. The raw trace is under the block's policy
+folder. Each trial directory contains client attempts and per-trial exports.
+
+For a workload-level classifier, define the objective and constraints before
+assigning one winning K per workload. Use cohort, target_prompt_tokens and
+target_interval_s as candidate inputs. Keep all repeats and policies for a
+workload_id in the same split. Outcome metrics and post-decision queue statistics
+would leak information. The full grid gives 64 distinct workload settings.
+
 ## Fixed K experiment on WSL
 
 Activate the Chitu environment and run from the repository root:

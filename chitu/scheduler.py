@@ -124,6 +124,10 @@ class SchedulerGroupList:
 
 
 class Scheduler:
+    # An optional CPU policy may break ties between equally ranked phases.
+    # It never selects individual requests or bypasses resource checks.
+    prefer_decode: Optional[Callable[[], bool]] = None
+
     @staticmethod
     def build(args, infer_args, *, dp_rank: int):
         bound = getattr(args, "max_consecutive_prefills", None)
@@ -739,6 +743,22 @@ class Scheduler:
             if not decode_waiting:
                 self.consecutive_prefills = 0
             elif self.consecutive_prefills >= bound:
+                filter_task_type = TaskType.Decode
+
+        elif (
+            self.prefer_decode is not None
+            and not self.is_warmup_stage
+            and filter_task_type == TaskType.Prefill
+        ):
+            top_priority = TaskPool.pool[task_ids[0]].priority
+            if (
+                any(
+                    TaskPool.pool[tid].task_type == TaskType.Decode
+                    and TaskPool.pool[tid].priority == top_priority
+                    for tid in task_ids
+                )
+                and self.prefer_decode()
+            ):
                 filter_task_type = TaskType.Decode
 
         # scheduling prefill tasks

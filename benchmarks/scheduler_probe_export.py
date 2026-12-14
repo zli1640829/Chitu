@@ -9,7 +9,7 @@ from pathlib import Path
 from statistics import mean
 
 
-def collect(directory, mode, trace):
+def collect(directory, mode, trace, offset=0):
     client = json.loads((directory / f"{mode}.json").read_text())
     args = client["args"]
     requests = client["requests"]
@@ -21,6 +21,7 @@ def collect(directory, mode, trace):
     arrivals = sorted(r["start_monotonic_ns"] for r in added)
     n = len(arrivals)
     policy = directory.name
+    gru = policy if policy in ("tf0", "tf50") else None
     k = int(policy) if policy.isdigit() else None
     scorer = (
         "request_preset,fcfs"
@@ -42,7 +43,9 @@ def collect(directory, mode, trace):
         trace=trace.name,
     )
     steps = []
-    with trace.open() as stream:
+    prefill_ids = set()
+    with trace.open("rb") as stream:
+        stream.seek(offset)
         for line in stream:
             row = json.loads(line)
             if row["warmup"]:
@@ -51,10 +54,20 @@ def collect(directory, mode, trace):
                 raise ValueError("Expected a single-GPU monotonic trace")
             call = row["calls"][0]
             ts = call["snapshot_monotonic_ns"]
-            if not start <= ts <= end:
+            # The main rank appends single-GPU snapshots in monotonic order.
+            if ts > end:
+                break
+            if ts < start:
                 continue
-            if call["max_consecutive_prefills"] != k or call["policy"] != scorer:
+            if (
+                call.get("gru") != gru
+                or call["max_consecutive_prefills"] != k
+                or call["policy"] != scorer
+            ):
                 raise ValueError(f"Trace policy does not match {directory}")
+            prediction = call.get("prediction") or {}
+            if call["types"][0] == "Prefill":
+                prefill_ids.update(call["selected"])
             queue = call["ready_prefill_count"]
             steps.append(
                 dict(
@@ -73,6 +86,9 @@ def collect(directory, mode, trace):
                     selected_type=call["types"][0],
                     selected_count=len(call["selected"]),
                     schedule_ms=call["schedule_ms"],
+                    gru_us=prediction.get("us"),
+                    gru_decode=prediction.get("decode"),
+                    gru_margin=prediction.get("margin"),
                     host_step_ms=row["host_step_ms"],
                 )
             )
@@ -85,10 +101,15 @@ def collect(directory, mode, trace):
         and summary["decode_content_gap_max_ms"] is not None
         and n == {"train": args["count"], "single": 1, "control": 0}[mode]
         and all(x is not None for x in lengths)
-        and (not n or any(s["selected_type"] == "Prefill" for s in steps))
+        and len(prefill_ids) == n
     )
     if not valid:
-        raise ValueError(f"Incomplete workload or trace: {directory}/{mode}")
+        raise ValueError(
+            f"Incomplete workload or trace: {directory}/{mode}, "
+            f"valid_run={summary['valid_run']}, injected={n}, "
+            f"distinct prefill requests in trace={len(prefill_ids)}, "
+            f"missing prompt lengths={lengths.count(None)}, steps={len(steps)}"
+        )
     gaps = []
     for r in requests:
         if r["id"].startswith("decode-"):
@@ -96,6 +117,7 @@ def collect(directory, mode, trace):
             gaps.append(
                 max((b - a) / 1e6 for a, b in zip(events, events[1:]) if b >= start)
             )
+    predictions = [s for s in steps if s["gru_us"] is not None]
     result = dict(
         **identity,
         target_rate_rps=1 / args["interval"] if n > 1 and args["interval"] else None,
@@ -110,17 +132,27 @@ def collect(directory, mode, trace):
         peak_prefill_queue=max(s["prefill_queue_length"] for s in steps),
         mean_ready_decode=mean(s["ready_decode_count"] for s in steps),
         mean_schedule_ms=mean(s["schedule_ms"] for s in steps),
+        gru_calls=len(predictions),
+        gru_decode_calls=sum(s["gru_decode"] for s in predictions),
+        gru_overrides=sum(
+            s["gru_decode"] != (s["selected_type"] == "Decode") for s in predictions
+        ),
+        mean_gru_us=mean(s["gru_us"] for s in predictions) if predictions else None,
         mean_request_max_gap_ms=mean(gaps),
         **{key: value for key, value in summary.items() if key != "note"},
     )
     return result, steps
 
 
-def measurements(roots):
+def measurements(roots, train_offset=None):
     for root in roots:
-        for policy in ("pf", "fcfs", "1", "2", "4", "8"):
+        for policy in ("pf", "fcfs", "1", "2", "4", "8", "tf0", "tf50"):
             directory = root / policy
             if not directory.is_dir():
+                continue
+            if train_offset is not None:
+                (trace,) = (root.parent / policy).glob("scheduler_probe.*.jsonl")
+                yield collect(directory, "train", trace, train_offset)
                 continue
             modes = [
                 mode
@@ -138,12 +170,12 @@ def measurements(roots):
                 yield collect(directory, mode, traces[0])
 
 
-def export(roots, output):
+def export(roots, output, train_offset=None):
     output.mkdir(parents=True, exist_ok=True)
     writers = {}
     counts = {"workload_results": 0, "scheduler_steps": 0}
     with ExitStack() as stack:
-        for result, steps in measurements(roots):
+        for result, steps in measurements(roots, train_offset):
             for name, rows in (
                 ("workload_results", [result]),
                 ("scheduler_steps", steps),
@@ -159,7 +191,8 @@ def export(roots, output):
                 counts[name] += len(rows)
     if not writers:
         raise ValueError("No completed policy directories found")
-    for name, count in counts.items():
+    # Publish the workload row last so it can serve as the resume marker.
+    for name, count in reversed(counts.items()):
         path = output / f"{name}.csv"
         (output / f"{name}.csv.tmp").replace(path)
         print(f"{path}: {count} rows")
@@ -169,5 +202,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("roots", type=Path, nargs="+")
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument(
+        "--train-offset", type=int, help="Byte offset in a shared sweep trace"
+    )
     options = parser.parse_args()
-    export(options.roots, options.out)
+    export(options.roots, options.out, options.train_offset)

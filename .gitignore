@@ -118,9 +118,14 @@ log/*
 
 # K-bounded benchmark runs, client reports and scheduler traces
 chitu-k-*/
+chitu-gru-*/
+chitu-experiment-logs/
+matched_results.csv
+policy_summary.csv
 probe-results/
 fixed-k-dataset/
 scheduler_probe.*.jsonl
+stall_features.*.jsonl
 workload_results.csv
 scheduler_steps.csv
 train-stall.csv

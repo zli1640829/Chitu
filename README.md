@@ -4,6 +4,21 @@ This CSC290 project studies how new prompts interrupt ongoing output on a
 single GPU. It builds on [Chitu at 4cfae487](https://github.com/thu-pacman/chitu/tree/4cfae487).
 The original Chitu documentation follows the experiment guide below.
 
+## Closed-loop GRU scheduling
+
+The [GRU experiment](benchmarks/closed_loop_README.md) uses a small CPU model
+to choose between prefill and decode when both compete at the same priority.
+TF0 trained on its own previous decisions. TF50 used the reference decision
+half the time during training. Both use live scheduling history at inference.
+
+In the first two complete rounds (64 workloads each), TF50 reduced the
+maximum streaming gap in 70 of 128 trials while keeping p95 TTFT within
+110% and throughput at or above 90% of prefill first. K=4 met the same
+criteria in 67 trials, K=1 in 61 and TF0 in 56. TF50 still had gaps over
+one second in 23 trials, compared with three for K=4 and none for K=1.
+Fixed K protected ongoing streams more consistently against long pauses.
+These interim results use client streaming gaps as a proxy for token latency.
+
 ## How the scheduler works
 
 Chitu normally favors prefill when requests have equal priority. With
